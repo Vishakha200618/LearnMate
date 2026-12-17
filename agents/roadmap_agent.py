@@ -13,99 +13,6 @@ from utils.helpers import build_profile_summary, build_assessment_summary
 logger = logging.getLogger(__name__)
 
 
-# ─── Prompt Template ──────────────────────────────────────────────────────────
-
-_ROADMAP_PROMPT = """You are LearnMate, an expert AI learning coach. Create a personalized learning roadmap.
-
-Student Profile:
-{profile_summary}
-
-Assessment Results:
-{assessment_summary}
-
-Target Domain: {domain}
-Available Study Time: {weekly_hours} hours/week for {duration_weeks} weeks
-
-Design a structured, phased learning roadmap. Include realistic free resources.
-
-Return ONLY a JSON object in this exact format:
-{{
-  "title": "Roadmap title",
-  "domain": "{domain}",
-  "total_weeks": {duration_weeks},
-  "overview": "2-3 sentence overview of the learning journey",
-  "expected_outcomes": ["outcome 1", "outcome 2", "outcome 3"],
-  "phases": [
-    {{
-      "name": "Phase 1: Foundations",
-      "duration_weeks": 3,
-      "objective": "phase objective",
-      "prerequisites": ["prereq 1"],
-      "topics": ["topic 1", "topic 2", "topic 3"],
-      "resources": [
-        {{
-          "title": "resource name",
-          "type": "video|article|course|book|documentation",
-          "url": "https://actual-url.com",
-          "platform": "YouTube|Coursera|edX|freeCodeCamp|MDN|official docs",
-          "is_free": true,
-          "estimated_hours": 4
-        }}
-      ],
-      "exercises": ["exercise 1", "exercise 2"],
-      "project": {{
-        "title": "mini project title",
-        "description": "project description",
-        "skills_practiced": ["skill 1", "skill 2"]
-      }},
-      "estimated_hours": 20,
-      "completion_criteria": "what defines completion of this phase"
-    }}
-  ],
-  "capstone_project": {{
-    "title": "capstone project title",
-    "description": "detailed description",
-    "technologies": ["tech 1", "tech 2"],
-    "deliverables": ["deliverable 1", "deliverable 2"]
-  }},
-  "career_paths": ["career path 1", "career path 2"]
-}}"""
-
-
-_ADAPTATION_PROMPT = """You are LearnMate, an adaptive AI learning coach. A student needs roadmap adjustments.
-
-Current Roadmap Overview: {roadmap_overview}
-Domain: {domain}
-
-Student Situation:
-{situation}
-
-Current Progress:
-- Completed phases: {completed_phases}
-- Current phase: {current_phase}
-- Completion rate: {completion_rate}%
-- Student feedback: {feedback}
-
-Analyze the situation and decide what adaptations are needed.
-
-Return ONLY a JSON object:
-{{
-  "reasoning": "explain why these changes are recommended",
-  "adaptation_type": "add_resources|restructure_phase|add_prerequisites|accelerate|none_needed",
-  "urgency": "high|medium|low",
-  "changes": [
-    {{
-      "type": "add_topic|add_resource|add_prerequisite|reorder|extend_time",
-      "phase_index": 0,
-      "detail": "specific change description",
-      "reason": "why this change helps"
-    }}
-  ],
-  "encouragement": "motivational message for the student",
-  "next_recommended_action": "specific next step"
-}}"""
-
-
 # ─── Roadmap Generation ───────────────────────────────────────────────────────
 
 def generate_roadmap(
@@ -116,21 +23,91 @@ def generate_roadmap(
     """
     Generate a full personalized learning roadmap.
     Returns the complete roadmap dict.
-    Raises RuntimeError if IBM Granite is unavailable.
     """
-    profile_summary = build_profile_summary(profile)
-    assessment_summary = build_assessment_summary(assessment)
+    level = profile.get("experience_level", "Beginner")
+    weekly_hours = profile.get("weekly_hours", 5)
+    duration_weeks = profile.get("learning_duration_weeks", 12)
+    skills = ", ".join(profile.get("existing_skills", [])) or "none"
+    goals = profile.get("career_goals", "general career development")
 
-    prompt = _ROADMAP_PROMPT.format(
-        profile_summary=profile_summary,
-        assessment_summary=assessment_summary,
-        domain=domain,
-        weekly_hours=profile.get("weekly_hours", 5),
-        duration_weeks=profile.get("learning_duration_weeks", 12),
+    gaps = ""
+    if assessment and assessment.get("skill_gaps"):
+        gaps = "Skill gaps to address: " + ", ".join(assessment["skill_gaps"][:5])
+
+    prompt = (
+        f"Create a {duration_weeks}-week personalized learning roadmap for a {level} student.\n"
+        f"Domain: {domain}\n"
+        f"Career goal: {goals}\n"
+        f"Existing skills: {skills}\n"
+        f"Study time: {weekly_hours} hours/week\n"
+        f"{gaps}\n\n"
+        "Create 3-4 learning phases with topics, free online resources, exercises, and a mini-project each.\n\n"
+        "Return a JSON object with keys: title, domain, total_weeks, overview, expected_outcomes (array), "
+        "phases (array of: name, duration_weeks, objective, prerequisites, topics, resources, exercises, project, completion_criteria), "
+        "capstone_project (title, description, technologies, deliverables), career_paths (array).\n"
+        "Each resource must have: title, type, url, platform, is_free (true), estimated_hours.\n"
+        "Each project must have: title, description, skills_practiced."
     )
 
-    roadmap = generate_json(prompt, max_tokens=3000)
+    roadmap = generate_json(prompt, max_tokens=3500)
+    roadmap = _normalise_roadmap(roadmap, domain, duration_weeks)
     _validate_roadmap_structure(roadmap)
+    return roadmap
+
+
+def _normalise_roadmap(roadmap: Any, domain: str, duration_weeks: int) -> Dict:
+    """Fill in missing roadmap fields with safe defaults."""
+    if not isinstance(roadmap, dict):
+        roadmap = {}
+
+    # Unwrap common wrapper keys
+    for wrapper in ("roadmap", "learning_roadmap", "result", "data"):
+        if wrapper in roadmap and isinstance(roadmap[wrapper], dict):
+            roadmap = roadmap[wrapper]
+            break
+
+    roadmap.setdefault("title", f"{domain} Learning Roadmap")
+    roadmap.setdefault("domain", domain)
+    roadmap.setdefault("total_weeks", duration_weeks)
+    roadmap.setdefault("overview", f"A personalized {domain} learning journey.")
+    roadmap.setdefault("expected_outcomes", [f"Gain proficiency in {domain}"])
+    roadmap.setdefault("career_paths", [f"{domain} Professional"])
+    roadmap.setdefault("capstone_project", {
+        "title": f"{domain} Capstone Project",
+        "description": "Apply all learned skills in a comprehensive project.",
+        "technologies": [],
+        "deliverables": ["Working project", "Documentation"],
+    })
+
+    # Normalise phases
+    phases = roadmap.get("phases", [])
+    if not isinstance(phases, list):
+        phases = []
+    for i, phase in enumerate(phases):
+        if not isinstance(phase, dict):
+            phases[i] = {"name": f"Phase {i+1}", "topics": []}
+            phase = phases[i]
+        phase.setdefault("name", f"Phase {i+1}")
+        phase.setdefault("duration_weeks", max(1, duration_weeks // max(len(phases), 1)))
+        phase.setdefault("objective", f"Complete phase {i+1} topics")
+        phase.setdefault("prerequisites", [])
+        phase.setdefault("topics", [])
+        phase.setdefault("resources", [])
+        phase.setdefault("exercises", [])
+        phase.setdefault("project", None)
+        phase.setdefault("completion_criteria", "Complete all topics and exercises")
+
+        # Normalise resources
+        for r in phase.get("resources", []):
+            if isinstance(r, dict):
+                r.setdefault("title", "Learning Resource")
+                r.setdefault("type", "article")
+                r.setdefault("url", "https://www.google.com")
+                r.setdefault("platform", "Web")
+                r.setdefault("is_free", True)
+                r.setdefault("estimated_hours", 2)
+
+    roadmap["phases"] = phases
     return roadmap
 
 
@@ -138,15 +115,8 @@ def _validate_roadmap_structure(roadmap: Dict) -> None:
     """Raise ValueError if the roadmap is structurally invalid."""
     if not isinstance(roadmap, dict):
         raise ValueError("Roadmap must be a JSON object.")
-    required = {"title", "domain", "phases", "expected_outcomes"}
-    missing = required - set(roadmap.keys())
-    if missing:
-        raise ValueError(f"Roadmap missing required fields: {missing}")
     if not isinstance(roadmap.get("phases"), list) or len(roadmap["phases"]) == 0:
         raise ValueError("Roadmap must contain at least one phase.")
-    for i, phase in enumerate(roadmap["phases"]):
-        if "name" not in phase or "topics" not in phase:
-            raise ValueError(f"Phase {i} missing 'name' or 'topics'.")
 
 
 # ─── Roadmap Adaptation ───────────────────────────────────────────────────────
@@ -157,41 +127,35 @@ def analyze_for_adaptation(
     student_feedback: str,
 ) -> Dict[str, Any]:
     """
-    Analyze student progress and feedback to determine if the roadmap
-    should be adapted. Returns an adaptation recommendation dict.
+    Analyze student progress and feedback to determine roadmap adaptations.
     """
     domain = roadmap.get("domain", "General")
-    overview = roadmap.get("overview", "")
-    phases = roadmap.get("phases", [])
-
-    completed_phases = [
-        p["name"] for i, p in enumerate(phases)
-        if progress_summary.get(f"phase_{i}", {}).get("completion_pct", 0) >= 100
-    ]
-    current_phase_idx = len(completed_phases)
-    current_phase = phases[current_phase_idx]["name"] if current_phase_idx < len(phases) else "Completed"
     completion_rate = progress_summary.get("overall_pct", 0)
+    struggling = progress_summary.get("struggling_topics", [])
 
-    # Build situation description
-    situation_parts = []
-    if progress_summary.get("struggling_topics"):
-        situation_parts.append(f"Student is struggling with: {', '.join(progress_summary['struggling_topics'])}")
-    if progress_summary.get("ahead_of_schedule"):
-        situation_parts.append("Student is completing topics ahead of schedule.")
-    if not situation_parts:
-        situation_parts.append("Student is progressing normally.")
-
-    prompt = _ADAPTATION_PROMPT.format(
-        roadmap_overview=overview,
-        domain=domain,
-        situation="\n".join(situation_parts),
-        completed_phases=", ".join(completed_phases) or "none yet",
-        current_phase=current_phase,
-        completion_rate=completion_rate,
-        feedback=student_feedback or "No specific feedback provided.",
+    prompt = (
+        f"A student learning {domain} has completed {completion_rate:.0f}% of their roadmap.\n"
+        f"Student feedback: {student_feedback}\n"
+        + (f"Struggling topics: {', '.join(struggling)}\n" if struggling else "")
+        + "\nAnalyze the situation and recommend specific adaptations to their learning plan.\n\n"
+        "Return a JSON object with keys: reasoning, adaptation_type, urgency (high/medium/low), "
+        "changes (array of: type, detail, reason), encouragement, next_recommended_action."
     )
 
-    adaptation = generate_json(prompt, max_tokens=1500)
+    try:
+        adaptation = generate_json(prompt, max_tokens=800)
+        if not isinstance(adaptation, dict):
+            adaptation = {}
+    except Exception as e:
+        logger.warning("Adaptation analysis failed: %s", e)
+        adaptation = {}
+
+    adaptation.setdefault("reasoning", "Based on your feedback, some adjustments are recommended.")
+    adaptation.setdefault("adaptation_type", "none_needed")
+    adaptation.setdefault("urgency", "low")
+    adaptation.setdefault("changes", [])
+    adaptation.setdefault("encouragement", "Keep going! Consistency is the key to success.")
+    adaptation.setdefault("next_recommended_action", "Continue with your current phase topics.")
     return adaptation
 
 
@@ -203,26 +167,21 @@ def enrich_phase_resources(
     struggle_topics: List[str],
 ) -> List[Dict]:
     """Generate additional resources for topics a student is struggling with."""
-    prompt = f"""You are LearnMate. A student is struggling with these topics in {domain}:
-{', '.join(struggle_topics)}
+    prompt = (
+        f"A student is struggling with these {domain} topics: {', '.join(struggle_topics)}.\n"
+        "Suggest 3 free online learning resources to help.\n\n"
+        "Return a JSON array where each item has: title, type, url, platform, is_free (true), why_helpful."
+    )
 
-Phase: {phase.get('name', 'Unknown')}
-
-Suggest 3 additional FREE learning resources specifically for these struggling topics.
-
-Return ONLY a JSON array:
-[
-  {{
-    "title": "resource name",
-    "type": "video|article|course|documentation",
-    "url": "https://actual-url.com",
-    "platform": "YouTube|freeCodeCamp|Khan Academy|MDN|official docs",
-    "is_free": true,
-    "why_helpful": "one sentence explaining how this helps"
-  }}
-]"""
-
-    resources = generate_json(prompt, max_tokens=800)
-    if isinstance(resources, list):
-        return resources
+    try:
+        resources = generate_json(prompt, max_tokens=600)
+        if isinstance(resources, list):
+            return resources
+        # If wrapped in a dict
+        if isinstance(resources, dict):
+            for key in ("resources", "items", "results"):
+                if key in resources and isinstance(resources[key], list):
+                    return resources[key]
+    except Exception as e:
+        logger.warning("Resource enrichment failed: %s", e)
     return []

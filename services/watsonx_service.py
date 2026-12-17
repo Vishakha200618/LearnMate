@@ -1,6 +1,7 @@
 """
 LearnMate watsonx.ai Service
 All IBM Granite API calls are centralised here.
+Supports both chat (messages) and text generation APIs.
 """
 
 import logging
@@ -16,9 +17,7 @@ from config import (
 
 logger = logging.getLogger(__name__)
 
-# Lazy-import the IBM SDK so the app starts even without it installed
 _client = None
-_credentials_valid: Optional[bool] = None
 
 
 def _get_client():
@@ -30,10 +29,7 @@ def _get_client():
         from ibm_watsonx_ai import APIClient, Credentials
         from ibm_watsonx_ai.foundation_models import ModelInference
 
-        creds = Credentials(
-            url=WATSONX_URL,
-            api_key=IBM_CLOUD_API_KEY,
-        )
+        creds = Credentials(url=WATSONX_URL, api_key=IBM_CLOUD_API_KEY)
         api_client = APIClient(credentials=creds, project_id=WATSONX_PROJECT_ID)
         _client = ModelInference(
             model_id=WATSONX_MODEL_ID,
@@ -43,10 +39,7 @@ def _get_client():
         logger.info("watsonx.ai client initialised with model %s", WATSONX_MODEL_ID)
         return _client
     except ImportError:
-        logger.error("ibm-watsonx-ai package not installed.")
-        raise RuntimeError(
-            "ibm-watsonx-ai package is required. Run: pip install ibm-watsonx-ai"
-        )
+        raise RuntimeError("ibm-watsonx-ai package is required. Run: pip install ibm-watsonx-ai")
     except Exception as e:
         logger.error("Failed to initialise watsonx client: %s", e)
         raise
@@ -60,7 +53,8 @@ def generate_text(
 ) -> str:
     """
     Send a prompt to IBM Granite and return the generated text.
-    Raises RuntimeError if credentials are not configured.
+    Tries chat (messages) API first — the preferred format for Granite instruct models.
+    Falls back to generate_text if chat is not supported.
     """
     if not credentials_configured():
         raise RuntimeError(
@@ -75,14 +69,36 @@ def generate_text(
         "max_new_tokens": max_tokens,
         "temperature": temperature,
         "top_p": top_p,
-        "repetition_penalty": 1.1,
+        "repetition_penalty": 1.05,
     }
 
+    # ── Try chat/messages API first (Granite instruct models prefer this) ──────
+    try:
+        messages = [{"role": "user", "content": prompt}]
+        response = client.chat(messages=messages, params=params)
+        # Parse chat response
+        if isinstance(response, dict):
+            choices = response.get("choices", [])
+            if choices:
+                msg = choices[0].get("message", {})
+                text = msg.get("content", "").strip()
+                if text:
+                    return text
+            # Also check results format
+            results = response.get("results", [{}])
+            text = results[0].get("generated_text", "").strip()
+            if text:
+                return text
+        if isinstance(response, str) and response.strip():
+            return response.strip()
+    except Exception as chat_err:
+        logger.debug("Chat API attempt failed (%s), trying generate_text", chat_err)
+
+    # ── Fallback: raw generate_text API ───────────────────────────────────────
     try:
         response = client.generate_text(prompt=prompt, params=params)
         if isinstance(response, str):
             return response.strip()
-        # Handle dict response format
         if isinstance(response, dict):
             results = response.get("results", [{}])
             return results[0].get("generated_text", "").strip()
@@ -95,31 +111,97 @@ def generate_text(
 def generate_json(
     prompt: str,
     max_tokens: int = LLM_MAX_TOKENS,
-    retries: int = 2,
+    retries: int = 3,
 ) -> Any:
     """
-    Generate text from IBM Granite and parse it as JSON.
-    Retries up to `retries` times on parse failure.
+    Generate structured JSON from IBM Granite.
+    Uses a system+user message format and aggressive JSON extraction.
+    Retries up to `retries` times with increasingly explicit instructions.
     """
-    json_prompt = prompt + "\n\nRespond ONLY with valid JSON. Do not include markdown, explanations, or code fences."
+    retry_suffixes = [
+        "\n\nIMPORTANT: Output ONLY the raw JSON object. No markdown. No explanation. Start with { or [",
+        "\n\nCRITICAL: Your entire response must be valid JSON starting with { or [. Nothing else.",
+        "\n\nJSON ONLY. Begin your response with the opening brace { or bracket [.",
+    ]
 
     last_error = None
-    for attempt in range(retries + 1):
-        try:
-            raw = generate_text(json_prompt, max_tokens=max_tokens, temperature=0.3)
-            # Strip markdown code fences if present
-            cleaned = re.sub(r"```(?:json)?", "", raw).replace("```", "").strip()
-            # Find the first JSON object or array
-            match = re.search(r"(\{.*\}|\[.*\])", cleaned, re.DOTALL)
-            if match:
-                return json.loads(match.group(1))
-            return json.loads(cleaned)
-        except (json.JSONDecodeError, ValueError) as e:
-            last_error = e
-            logger.warning("JSON parse attempt %d failed: %s", attempt + 1, e)
-            continue
+    for attempt in range(retries):
+        suffix = retry_suffixes[min(attempt, len(retry_suffixes) - 1)]
+        full_prompt = prompt + suffix
 
-    raise ValueError(f"Could not parse JSON response after {retries+1} attempts: {last_error}")
+        try:
+            raw = generate_text(full_prompt, max_tokens=max_tokens, temperature=0.2)
+            logger.debug("Raw response (attempt %d): %s", attempt + 1, raw[:200])
+
+            if not raw or not raw.strip():
+                last_error = ValueError("Empty response from model")
+                logger.warning("Empty response on attempt %d", attempt + 1)
+                continue
+
+            parsed = _extract_json(raw)
+            if parsed is not None:
+                return parsed
+
+            last_error = ValueError(f"No valid JSON found in response: {raw[:300]}")
+            logger.warning("JSON extraction failed attempt %d. Raw: %s", attempt + 1, raw[:200])
+
+        except RuntimeError:
+            raise  # Don't retry credential/connection errors
+        except Exception as e:
+            last_error = e
+            logger.warning("Attempt %d failed: %s", attempt + 1, e)
+
+    raise ValueError(
+        f"Could not parse JSON response after {retries} attempts. "
+        f"Last error: {last_error}. "
+        "Check IBM Granite connection and try again."
+    )
+
+
+def _extract_json(text: str) -> Any:
+    """
+    Robustly extract a JSON object or array from arbitrary text.
+    Tries multiple strategies in order of confidence.
+    """
+    if not text:
+        return None
+
+    # 1. Strip markdown code fences
+    cleaned = re.sub(r"```(?:json|JSON)?\s*", "", text)
+    cleaned = re.sub(r"```\s*", "", cleaned).strip()
+
+    # 2. Try direct parse first
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+
+    # 3. Find the first { ... } block (greedy — takes the outermost)
+    brace_match = re.search(r"(\{[\s\S]*\})", cleaned)
+    if brace_match:
+        try:
+            return json.loads(brace_match.group(1))
+        except json.JSONDecodeError:
+            pass
+
+    # 4. Find the first [ ... ] block
+    bracket_match = re.search(r"(\[[\s\S]*\])", cleaned)
+    if bracket_match:
+        try:
+            return json.loads(bracket_match.group(1))
+        except json.JSONDecodeError:
+            pass
+
+    # 5. Try to find JSON starting from first { or [
+    for start_char in ["{", "["]:
+        idx = cleaned.find(start_char)
+        if idx != -1:
+            try:
+                return json.loads(cleaned[idx:])
+            except json.JSONDecodeError:
+                pass
+
+    return None
 
 
 def check_connection() -> Dict[str, Any]:
@@ -131,7 +213,7 @@ def check_connection() -> Dict[str, Any]:
             "error": "Credentials not configured",
         }
     try:
-        result = generate_text("Say 'OK' in one word.", max_tokens=10, temperature=0.0)
+        result = generate_text("Reply with the single word: CONNECTED", max_tokens=20, temperature=0.0)
         return {
             "connected": True,
             "model": WATSONX_MODEL_ID,
