@@ -1,0 +1,46 @@
+# Environment & Credentials
+.env
+*.env
+
+# Database files (contain personal student data)
+*.db
+*.sqlite
+*.sqlite3
+learnmate_data/
+
+# Python
+__pycache__/
+*.py[cod]
+*.class
+*.so
+.Python
+env/
+venv/
+.venv/
+ENV/
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Assets (generated)
+assets/generated/
