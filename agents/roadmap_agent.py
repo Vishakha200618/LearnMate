@@ -21,38 +21,98 @@ def generate_roadmap(
     domain: str,
 ) -> Dict[str, Any]:
     """
-    Generate a full personalized learning roadmap.
-    Returns the complete roadmap dict.
+    Generate a full personalized learning roadmap using a two-pass approach
+    to stay within token limits:
+      Pass 1 — skeleton: phases with names, topics, objectives (~800 tokens)
+      Pass 2 — enrich each phase with resources and projects (~600 tokens each)
     """
     level = profile.get("experience_level", "Beginner")
     weekly_hours = profile.get("weekly_hours", 5)
     duration_weeks = profile.get("learning_duration_weeks", 12)
     skills = ", ".join(profile.get("existing_skills", [])) or "none"
     goals = profile.get("career_goals", "general career development")
+    num_phases = 3 if duration_weeks <= 8 else 4
 
     gaps = ""
     if assessment and assessment.get("skill_gaps"):
-        gaps = "Skill gaps to address: " + ", ".join(assessment["skill_gaps"][:5])
+        gaps = "Skill gaps: " + ", ".join(assessment["skill_gaps"][:3])
 
-    prompt = (
-        f"Create a {duration_weeks}-week personalized learning roadmap for a {level} student.\n"
-        f"Domain: {domain}\n"
-        f"Career goal: {goals}\n"
-        f"Existing skills: {skills}\n"
-        f"Study time: {weekly_hours} hours/week\n"
+    # ── Pass 1: Generate compact skeleton ─────────────────────────────────────
+    skeleton_prompt = (
+        f"Create a {duration_weeks}-week {domain} learning roadmap for a {level} student.\n"
+        f"Career goal: {goals[:120]}\n"
+        f"Existing skills: {skills[:100]}\n"
         f"{gaps}\n\n"
-        "Create 3-4 learning phases with topics, free online resources, exercises, and a mini-project each.\n\n"
-        "Return a JSON object with keys: title, domain, total_weeks, overview, expected_outcomes (array), "
-        "phases (array of: name, duration_weeks, objective, prerequisites, topics, resources, exercises, project, completion_criteria), "
-        "capstone_project (title, description, technologies, deliverables), career_paths (array).\n"
-        "Each resource must have: title, type, url, platform, is_free (true), estimated_hours.\n"
-        "Each project must have: title, description, skills_practiced."
+        f"Return a JSON object with ONLY these keys:\n"
+        f"title (string), domain (string), total_weeks (number), "
+        f"overview (1 sentence), expected_outcomes (array of 3 strings), "
+        f"career_paths (array of 2 strings), "
+        f"capstone_project (object with: title, description, technologies array, deliverables array), "
+        f"phases (array of exactly {num_phases} objects, each with: "
+        f"name, duration_weeks, objective, prerequisites array, "
+        f"topics array of 4-5 strings, exercises array of 2 strings, "
+        f"completion_criteria string)."
     )
 
-    roadmap = generate_json(prompt, max_tokens=3500)
-    roadmap = _normalise_roadmap(roadmap, domain, duration_weeks)
-    _validate_roadmap_structure(roadmap)
-    return roadmap
+    skeleton = generate_json(skeleton_prompt, max_tokens=1800)
+    skeleton = _normalise_roadmap(skeleton, domain, duration_weeks)
+
+    # ── Pass 2: Enrich each phase with resources + project ────────────────────
+    for i, phase in enumerate(skeleton.get("phases", [])):
+        topics_str = ", ".join(phase.get("topics", [])[:4])
+        resource_prompt = (
+            f"For a {level} student learning {domain}, phase: '{phase.get('name', '')}'\n"
+            f"Topics: {topics_str}\n\n"
+            f"Return a JSON object with two keys:\n"
+            f"resources (array of 2 objects, each: title, type, url, platform, is_free=true, estimated_hours),\n"
+            f"project (object with: title, description, skills_practiced array of 2 strings)."
+        )
+        try:
+            enrichment = generate_json(resource_prompt, max_tokens=700)
+            if isinstance(enrichment, dict):
+                if "resources" in enrichment and isinstance(enrichment["resources"], list):
+                    phase["resources"] = enrichment["resources"]
+                if "project" in enrichment and isinstance(enrichment["project"], dict):
+                    phase["project"] = enrichment["project"]
+        except Exception as e:
+            logger.warning("Phase %d enrichment failed (non-fatal): %s", i, e)
+            # Fallback resources so the roadmap is never empty
+            phase.setdefault("resources", _fallback_resources(domain))
+            phase.setdefault("project", _fallback_project(phase.get("name", f"Phase {i+1}"), domain))
+
+    _validate_roadmap_structure(skeleton)
+    return skeleton
+
+
+def _fallback_resources(domain: str) -> List[Dict]:
+    """Return basic free resources if enrichment fails."""
+    return [
+        {
+            "title": f"{domain} - Full Tutorial",
+            "type": "video",
+            "url": "https://www.youtube.com",
+            "platform": "YouTube",
+            "is_free": True,
+            "estimated_hours": 4,
+        },
+        {
+            "title": f"{domain} Documentation",
+            "type": "documentation",
+            "url": "https://www.google.com",
+            "platform": "Web",
+            "is_free": True,
+            "estimated_hours": 2,
+        },
+    ]
+
+
+def _fallback_project(phase_name: str, domain: str) -> Dict:
+    """Return a basic project if enrichment fails."""
+    return {
+        "title": f"{phase_name} Practice Project",
+        "description": f"Apply the {domain} concepts from this phase in a hands-on project.",
+        "skills_practiced": [domain, "Problem Solving"],
+    }
 
 
 def _normalise_roadmap(roadmap: Any, domain: str, duration_weeks: int) -> Dict:

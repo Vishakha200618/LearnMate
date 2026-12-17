@@ -162,6 +162,7 @@ def _extract_json(text: str) -> Any:
     """
     Robustly extract a JSON object or array from arbitrary text.
     Tries multiple strategies in order of confidence.
+    Handles truncated responses via brace-counting repair.
     """
     if not text:
         return None
@@ -170,13 +171,13 @@ def _extract_json(text: str) -> Any:
     cleaned = re.sub(r"```(?:json|JSON)?\s*", "", text)
     cleaned = re.sub(r"```\s*", "", cleaned).strip()
 
-    # 2. Try direct parse first
+    # 2. Direct parse
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError:
         pass
 
-    # 3. Find the first { ... } block (greedy — takes the outermost)
+    # 3. First complete { ... } block
     brace_match = re.search(r"(\{[\s\S]*\})", cleaned)
     if brace_match:
         try:
@@ -184,7 +185,7 @@ def _extract_json(text: str) -> Any:
         except json.JSONDecodeError:
             pass
 
-    # 4. Find the first [ ... ] block
+    # 4. First complete [ ... ] block
     bracket_match = re.search(r"(\[[\s\S]*\])", cleaned)
     if bracket_match:
         try:
@@ -192,7 +193,7 @@ def _extract_json(text: str) -> Any:
         except json.JSONDecodeError:
             pass
 
-    # 5. Try to find JSON starting from first { or [
+    # 5. Find JSON starting from first { or [
     for start_char in ["{", "["]:
         idx = cleaned.find(start_char)
         if idx != -1:
@@ -201,7 +202,61 @@ def _extract_json(text: str) -> Any:
             except json.JSONDecodeError:
                 pass
 
+    # 6. Truncation repair — response was cut off mid-JSON
+    for start_char in ["{", "["]:
+        idx = cleaned.find(start_char)
+        if idx != -1:
+            repaired = _repair_truncated_json(cleaned[idx:])
+            if repaired is not None:
+                logger.warning("Parsed truncated JSON after auto-repair (may be incomplete)")
+                return repaired
+
     return None
+
+
+def _repair_truncated_json(fragment: str) -> Any:
+    """
+    Repair a truncated JSON string by counting unclosed braces/brackets
+    and appending the missing closing characters.
+    """
+    stack = []
+    in_string = False
+    escape_next = False
+
+    for char in fragment:
+        if escape_next:
+            escape_next = False
+            continue
+        if char == "\\" and in_string:
+            escape_next = True
+            continue
+        if char == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if char in "{[":
+            stack.append("}" if char == "{" else "]")
+        elif char in "}]":
+            if stack and stack[-1] == char:
+                stack.pop()
+
+    if not stack:
+        try:
+            return json.loads(fragment)
+        except json.JSONDecodeError:
+            return None
+
+    # Strip trailing incomplete token before closing
+    repaired = fragment.rstrip().rstrip(",").rstrip()
+    if in_string:
+        repaired += '"'
+    repaired += "".join(reversed(stack))
+
+    try:
+        return json.loads(repaired)
+    except json.JSONDecodeError:
+        return None
 
 
 def check_connection() -> Dict[str, Any]:
